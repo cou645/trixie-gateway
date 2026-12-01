@@ -28,7 +28,7 @@ jobs:
           - os: macos-15-intel    # Intel (macos-13 image is retired)
             name: macos-x86_64
             artifact: dist/TrixieGateway.app
-          - os: macos-14          # Apple silicon
+          - os: macos-15          # Apple silicon (macos-14 images retired Dec 2026)
             name: macos-arm64
             artifact: dist/TrixieGateway.app
 
