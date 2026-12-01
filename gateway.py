@@ -267,10 +267,39 @@ _ROOT_ROUTES = [(None, "/yay/firewall"), ("PUT", "/yay/layers/"), (None, "/yay/n
 
 
 def _needs_root(req: web.Request) -> bool:
-    if sys.platform != "linux" or os.geteuid() == 0:
+    if sys.platform != "linux":
         return False
     return any(req.path.startswith(prefix) and (method is None or req.method == method)
                for method, prefix in _ROOT_ROUTES)
+
+
+JOURNAL_KEY = web.AppKey("journal", object)
+
+
+def _journal_root_action(req: web.Request, body: dict, out: dict):
+    """The journal entry the gateway's own handlers wrote for these routes."""
+    journal = req.app.get(JOURNAL_KEY)
+    if journal is None or req.method == "GET" or not isinstance(out, dict) or not out.get("ok"):
+        return
+    p, m = req.path, req.method
+    if p.startswith("/yay/layers/"):
+        name = p.rsplit("/", 1)[-1]
+        journal.append("layer_mount" if body.get("active") else "layer_umount", name)
+    elif p == "/yay/firewall/rule":
+        journal.append("firewall_rule_add" if m == "POST" else "firewall_rule_del",
+                       str(body.get("chain", "")), body)
+    elif p == "/yay/firewall/policy":
+        journal.append("firewall_policy", str(body.get("chain", "")), {"policy": body.get("policy")})
+    elif p == "/yay/firewall/flush":
+        journal.append("firewall_flush", str(body.get("chain") or "all"))
+    elif p == "/yay/firewall/preset":
+        journal.append("firewall_preset", str(body.get("name", "")))
+    elif p == "/yay/network/wifi/connect":
+        journal.append("wifi_connect", str(out.get("ssid", "")))
+    elif p == "/yay/network/wifi/disconnect":
+        journal.append("wifi_disconnect", str(out.get("device", "")))
+    elif p.startswith("/yay/network/wm/"):
+        journal.append("wifi_manager", f"{p.rsplit('/', 1)[-1]}: {out.get('message', '')}")
 
 
 @web.middleware
@@ -282,13 +311,32 @@ async def platform_guard_middleware(req: web.Request, handler):
     useful to whoever is holding the phone.
     """
     if _needs_root(req):
-        if root_helper.available():
-            # the root helper validates and runs just this action (G6)
-            body = await req.json() if req.can_read_body else {}
+        # Firewall, Wi-Fi and layer actions run as root and take their
+        # arguments from the phone, so they always go through the root
+        # helper's argument checks: in a separate helper process when the
+        # gateway runs as a normal user (G6), in this process when it is
+        # root. As root these used to skip the checks entirely -- a Wi-Fi
+        # name with a quote and a newline wrote extra lines into a
+        # wpa_supplicant config run as root.
+        if os.geteuid() == 0 or root_helper.available():
             try:
-                status, out = await root_helper.call(req.method, req.path, body, dict(req.query))
-            except (OSError, ValueError) as e:
-                status, out = 503, {"ok": False, "error": f"root helper unavailable: {e}"}
+                body = await req.json() if req.can_read_body else {}
+            except ValueError:
+                return web.json_response({"ok": False, "error": "body must be JSON"}, status=400)
+            if not isinstance(body, dict):
+                return web.json_response({"ok": False, "error": "body must be a JSON object"},
+                                         status=400)
+            if os.geteuid() == 0:
+                status, out = await root_helper.dispatch(req.method, req.path, body,
+                                                         dict(req.query))
+            else:
+                try:
+                    status, out = await root_helper.call(req.method, req.path, body,
+                                                         dict(req.query))
+                except (OSError, ValueError) as e:
+                    status, out = 503, {"ok": False, "error": f"root helper unavailable: {e}"}
+            if status == 200:
+                _journal_root_action(req, body, out)
             return web.json_response(out, status=status)
         return web.json_response(
             {"ok": False, "error": "needs administrator rights: the gateway runs as a normal "
@@ -317,6 +365,18 @@ def _browser_foreign(req: web.Request) -> bool:
         return True
     origin = req.headers.get("Origin")
     return origin is not None and origin != f"{req.scheme}://{req.host}"
+
+
+# Headers a reverse proxy adds. A proxy on this PC -- Tailscale Serve or
+# Funnel above all -- connects from 127.0.0.1, so its requests would pass as
+# this PC (trusted for /admin and pairing) although they came from the
+# tailnet or the internet.
+_PROXY_HEADERS = ("X-Forwarded-For", "Forwarded", "X-Real-IP", "X-Forwarded-Host",
+                  "Tailscale-User-Login", "Tailscale-Funnel-Request")
+
+
+def _proxied(req: web.Request) -> bool:
+    return any(h in req.headers for h in _PROXY_HEADERS)
 
 
 class TrixieGateway:
@@ -382,6 +442,7 @@ class TrixieGateway:
         app = web.Application(middlewares=[auth_middleware,
                                            platform_guard_middleware,
                                            normalize_path_middleware()])
+        app[JOURNAL_KEY] = self.journal
         self._routes(app)
         return app
 
@@ -425,6 +486,10 @@ class TrixieGateway:
 
     async def _authorise(self, req: web.Request):
         """None = let it through, else the refusal response."""
+        if clip_rules.is_local(req.remote) and _proxied(req):
+            return web.json_response(
+                {"error": "requests forwarded by a proxy on this PC (Tailscale Serve/Funnel) "
+                          "are refused: phones connect to the gateway's own port"}, status=403)
         if not self._network_allowed(req.remote):
             return web.json_response(
                 {"error": "this gateway only answers over Tailscale "
@@ -1105,12 +1170,33 @@ class TrixieGateway:
         return await self._pm_call(personal_manager.list_items(
             req.rel_url.query.get("collection", "")))
 
+    def _can_run_commands(self, req: web.Request) -> bool:
+        """The per-device Terminal permission (/admin). Anything that makes
+        this PC run a command -- the terminal, PM rsync and cron entries --
+        needs it, or a device with the terminal off could still run commands
+        through a cron job. The Unix socket (no remote) is this PC."""
+        tok = req.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        return not req.remote or self.broker.can_terminal(tok)
+
+    _TERMINAL_OFF = ("The terminal is off for this device, and rsync and cron entries run "
+                     "commands. Turn it on for this device on the PC: "
+                     "http://localhost:8772/admin (Paired devices).")
+
+    def _pm_commands_refused(self, req: web.Request, collection: str):
+        if collection in ("rsync_tasks", "cron") and not self._can_run_commands(req):
+            return web.json_response({"ok": False, "error": self._TERMINAL_OFF}, status=403)
+        return None
+
     async def _pm_add(self, req: web.Request) -> web.Response:
         c = req.match_info["collection"]
+        if (refused := self._pm_commands_refused(req, c)) is not None:
+            return refused
         return await self._pm_call(personal_manager.add_item(c, await req.json()), f"add {c}")
 
     async def _pm_update(self, req: web.Request) -> web.Response:
         c, i = req.match_info["collection"], req.match_info["id"]
+        if (refused := self._pm_commands_refused(req, c)) is not None:
+            return refused
         return await self._pm_call(personal_manager.update_item(c, i, await req.json()),
                                    f"update {c} {i}")
 
@@ -1120,9 +1206,12 @@ class TrixieGateway:
 
     async def _pm_apply(self, req: web.Request) -> web.Response:
         lines = (await req.json()).get("lines", "")
-        return await self._pm_call(personal_manager.apply_lines(lines), "apply")
+        return await self._pm_call(personal_manager.apply_lines(
+            lines, allow_commands=self._can_run_commands(req)), "apply")
 
     async def _pm_cron_enabled(self, req: web.Request) -> web.Response:
+        if (refused := self._pm_commands_refused(req, "cron")) is not None:
+            return refused
         body = await req.json()
         return await self._pm_call(personal_manager.set_cron_enabled(
             body.get("match", ""), bool(body.get("enabled", True))),
@@ -1732,6 +1821,8 @@ class TrixieGateway:
 
     async def run(self, socket_path: str, port: int):
         self.port = port  # read by _qr_gateway_url to build the QR's URL
+        if port:   # Funnel must never publish the gateway itself
+            wifi_manager.GATEWAY_PORTS = {str(port), str(port + 1)}
         runner = web.AppRunner(self.app)
         await runner.setup()
 
@@ -1994,6 +2085,7 @@ def main():
     else:
         LOG.info("edition: Pro (licensed)")
 
+    globals()["WIFI_IFACE"] = args.wifi_iface   # root_helper's Wi-Fi routes read this default
     gw = TrixieGateway(args.config, wifi_iface=args.wifi_iface)
 
     if args.pidfile:
@@ -2028,6 +2120,9 @@ def main():
             args.pidfile.unlink(missing_ok=True)
 
 if __name__ == "__main__":
+    # root_helper (and tests) "import gateway": let that be this module, not a
+    # second copy with its own state
+    sys.modules.setdefault("gateway", sys.modules[__name__])
     if sys.argv[1:2] == ["--root-helper"]:
         # the single-file binary is also the root helper (G6):
         #   sudo trixie-gateway --root-helper --user NAME

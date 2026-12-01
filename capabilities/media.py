@@ -620,6 +620,8 @@ async def kill_session(pid: int) -> dict:
 async def launch_source(source: str, path: str | None = None) -> dict:
     env = {**os.environ, "DISPLAY": _DISPLAY}
 
+    if path and str(path).startswith("-"):     # would be read as an option
+        return {"ok": False, "error": f"invalid path: {path}"}
     if source == "file" and path:
         # yay-media-open manages its own stdin pipe
         proc = await asyncio.create_subprocess_exec(

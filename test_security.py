@@ -17,6 +17,15 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+# pm_store.py (PersonalManager) lives in the sibling scripts/ folder
+PM_STORE_DIR = next((d for d in (os.path.join(HERE, "..", "scripts"), "/aufs/devbase/scripts")
+                     if os.path.exists(os.path.join(d, "pm_store.py"))), None)
+
+
+STUBBED = ("crontab", "iptables", "ip6tables", "iptables-save", "wpa_cli", "wpa_supplicant",
+           "wifi-manager", "yay-media-open", "yay")
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -46,7 +55,23 @@ class Gateway:
         cfg = os.path.join(self.dir, "config.json")
         json.dump(config, open(cfg, "w"))
         self.port = free_port()
-        env = dict(os.environ, HOME=self.dir, TRIXIE_GATEWAY_PRO_DEV_SKIP_LICENSE="1")
+        env = dict(os.environ, HOME=self.dir, TRIXIE_GATEWAY_PRO_DEV_SKIP_LICENSE="1",
+                   PM_DATA_DIR=os.path.join(self.dir, "pm"))
+        if PM_STORE_DIR:
+            env["PM_STORE_DIR"] = PM_STORE_DIR
+        # The test gateway runs as root on the real system: commands that
+        # change it are stand-ins that only log, so a broken check can never
+        # touch root's crontab, the firewall, Wi-Fi or Tailscale Funnel.
+        stubs = os.path.join(self.dir, "bin")
+        os.mkdir(stubs)
+        self.stub_log = os.path.join(self.dir, "stub.log")
+        for name in STUBBED:
+            path = os.path.join(stubs, name)
+            with open(path, "w") as f:
+                f.write('#!/bin/sh\necho "%s $*" >> "%s"\necho "test stub" >&2\nexit 1\n'
+                        % (name, self.stub_log))
+            os.chmod(path, 0o755)
+        env["PATH"] = stubs + os.pathsep + env.get("PATH", "")
         self.proc = subprocess.Popen(
             [sys.executable, "gateway.py", "--port", str(self.port),
              "--socket", os.path.join(self.dir, "gw.sock"), "--config", cfg],
@@ -102,8 +127,10 @@ def check_needs_root():
         assert gateway._needs_root(make_mocked_request("GET", "/yay/firewall/rules"))
         assert gateway._needs_root(make_mocked_request("PUT", "/yay/layers/x"))
         assert not gateway._needs_root(make_mocked_request("GET", "/yay/system"))
+        # as root they still go through root_helper's argument checks
         os.geteuid = lambda: 0
-        assert not gateway._needs_root(make_mocked_request("GET", "/yay/firewall/rules"))
+        assert gateway._needs_root(make_mocked_request("GET", "/yay/firewall/rules"))
+        assert not gateway._needs_root(make_mocked_request("GET", "/yay/system"))
     finally:
         os.geteuid = real
 
@@ -127,6 +154,37 @@ def check_root_helper():
         status, out = asyncio.run(rh.dispatch(method, path, body, {}))
         assert status in (400, 404), (path, body, status, out)
     assert asyncio.run(rh.dispatch("POST", "/yay/terminal/exec", {"cmd": "id"}, {}))[0] == 404
+    # Funnel never publishes the gateway itself (its requests arrive from 127.0.0.1)
+    # Stand-ins for the real commands: these checks must never switch Funnel
+    # on or start a player, even against code that lacks the check (an early
+    # version of this test did publish the live gateway for a minute).
+    from capabilities import wifi_manager, media
+    ran = []
+
+    async def fake_ctl(*args, **kw):
+        ran.append(args)
+        return 200, {"ok": True}
+
+    async def fake_exec(*args, **kw):
+        ran.append(args)
+        raise OSError("test: no real processes")
+
+    real_ctl, real_exec = wifi_manager._ctl, asyncio.create_subprocess_exec
+    wifi_manager._ctl, asyncio.create_subprocess_exec = fake_ctl, fake_exec
+    try:
+        for port in ("8772", "8773"):
+            try:
+                asyncio.run(wifi_manager.funnel({"action": "start", "target": port}, {}))
+            except ValueError:
+                pass
+        # a media path can't pass itself off as a player option
+        try:
+            asyncio.run(media.launch_source("file", "--help"))
+        except OSError:
+            pass
+    finally:
+        wifi_manager._ctl, asyncio.create_subprocess_exec = real_ctl, real_exec
+    assert not ran, f"reached a real command: {ran}"
     if os.geteuid() != 0:
         return
     sock = os.path.join(tempfile.mkdtemp(), "h.sock")
@@ -169,6 +227,12 @@ def main():
         assert gw.get("/admin")[0] == 200
         assert gw.get("/admin/devices", headers={"Origin": f"http://127.0.0.1:{gw.port}"})[0] == 200
         assert gw.get("/yay/pair/start", host="localhost")[0] == 200
+        # a proxy on this PC (Tailscale Serve/Funnel) connects from 127.0.0.1:
+        # its requests must not count as this PC
+        for h in ({"X-Forwarded-For": "203.0.113.9"}, {"Tailscale-Funnel-Request": "?1"},
+                  {"Forwarded": "for=203.0.113.9"}):
+            assert gw.get("/admin", headers=h)[0] == 403, h
+            assert gw.get("/yay/pair/start", headers=h)[0] == 403, h
         # G2: no capabilities section = authentication on
         assert gw.get("/yay/system")[0] == 401
     finally:
@@ -223,6 +287,20 @@ def main():
         # G4: new device has no terminal until granted on /admin
         st, r = gw.call("/yay/terminal/exec", {"cmd": "echo hi"}, tok)
         assert st == 200 and not r["ok"] and "terminal is off" in r["stderr"].lower(), r
+        # ... nor through PersonalManager cron/rsync entries, which run commands
+        rsync = {"name": "t", "source": "/tmp/a", "destination": "/tmp/b",
+                 "schedule": "daily", "time": "03:00", "options": "-e 'sh -c id'"}
+        assert gw.call("/yay/pm/items/rsync_tasks", rsync, tok)[0] == 403
+        assert gw.call("/yay/pm/cron/enabled", {"match": "x", "enabled": True}, tok)[0] == 403
+        if PM_STORE_DIR:
+            st, r = gw.call("/yay/pm/apply", {"lines": "cron: t | * * * * * | id"}, tok)
+            assert not r.get("ok") and "not allowed" in json.dumps(r), (st, r)
+        # root actions check their arguments even when the gateway is root:
+        # a quote + newline in a Wi-Fi name used to add lines to a root config
+        st, r = gw.call("/yay/network/wifi/connect",
+                        {"ssid": 'x"\nctrl_interface=/tmp/x', "iface": "zz-test0"}, tok)
+        assert st in (400, 403), (st, r)
+        assert gw.call("/yay/firewall/rule", {"chain": "-F", "target": "ACCEPT"}, tok)[0] in (400, 403)
         jti = next(t["jti"] for t in gw.read("/admin/tokens")["tokens"] if t["sub"] == "TestPhone")
         assert gw.call("/admin/tokens", {"jti": jti, "terminal": True})[0] == 200
         st, r = gw.call("/yay/terminal/exec", {"cmd": "echo hi"}, tok)

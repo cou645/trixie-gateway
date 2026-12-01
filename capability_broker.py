@@ -96,11 +96,14 @@ class CapabilityBroker:
 
     def renew(self, token: str, ttl_seconds: int) -> str | None:
         """A fresh token for the same device, scope and terminal permission;
-        the old one is revoked so only one stays live per renewal."""
+        the old one is revoked so only one stays live per renewal. It never
+        expires sooner than the old one: the app's Renew button asked for 30
+        days and so turned a 10-year pairing into a 30-day one."""
         c = self._check(token)
         if not c:
             return None
         jti, payload = c
+        ttl_seconds = max(ttl_seconds, int(payload.get("exp", 0)) - int(time.time()))
         new = self.issue(payload.get("scope", "chat"), ttl_seconds, payload.get("sub", "unknown"))
         new_jti = self._verify(new)["jti"]
         self._tokens[new_jti]["terminal"] = self._tokens[jti].get("terminal", False)
@@ -206,4 +209,6 @@ if __name__ == "__main__":
     t4 = b.issue("admin", 3600, "Renew"); b.set_token(b._jti(t4, b._verify(t4)), terminal=True)
     t5 = b.renew(t4, 7200)
     assert b.subject(t5) == "Renew" and b.can_terminal(t5) and not b.validate(t4, "device")
+    t6 = b.renew(t5, 60)                                # renewal never shortens
+    assert b._verify(t6)["exp"] >= b._verify(t5)["exp"]
     print("capability_broker selftest OK")
