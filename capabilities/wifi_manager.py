@@ -24,6 +24,11 @@ _CANDIDATES = ("wifi-manager", "/opt/wifi-manager/bin/wifi-manager", "/usr/local
 _IFACE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}$")
 _NODE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}$")
 _FUNNEL_PORTS = ("443", "8443", "10000")
+# The gateway's own HTTP and HTTPS ports (the gateway sets its real ones at
+# start). Funnel connects to its target from 127.0.0.1, which the gateway
+# trusts as this PC, so publishing the gateway would hand /admin and pairing
+# to the internet.
+GATEWAY_PORTS = {"8772", "8773"}
 
 
 def _command() -> str | None:
@@ -131,6 +136,9 @@ async def funnel(body: dict, query: dict) -> tuple[int, dict]:
         target = str(body.get("target", ""))
         if not re.fullmatch(r"\d{1,5}", target) or not 0 < int(target) < 65536:
             raise ValueError("target must be a local port number, e.g. 8080")
+        if target in GATEWAY_PORTS:
+            raise ValueError("Funnel can't publish the gateway itself: it would open "
+                             "the PC's admin page and pairing to the internet")
         args += ["--target", target]
     return await _ctl(*args)
 

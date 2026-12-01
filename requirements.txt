@@ -30,3 +30,6 @@ evdev==2.0.0 ; sys_platform == "linux"
 # _draw_peer_cursors) -- already an av/aiortc transitive dep, pinned here
 # since it's now imported directly rather than incidentally present.
 Pillow==12.3.0
+# webrtc_screen.py imports numpy directly (the cursor overlay); without it
+# the gateway and its CI tests fail to import (CI red since 2026-11-08).
+numpy==2.5.2

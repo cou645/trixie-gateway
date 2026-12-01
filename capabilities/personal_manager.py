@@ -14,8 +14,9 @@ phone sees and changes exactly what every other front end does.
 pm_store.py is found via PM_STORE_DIR, else ../scripts beside this repo.
 Passwords, documents and diary are never exposed.
 
-The phone's paired token is already admin (it can open a terminal), so
-rsync/cron changes here are no escalation — allow_commands=True.
+rsync and cron entries run commands on this PC, so they need the same
+per-device Terminal permission as /yay/terminal/exec (the gateway passes
+allow_commands accordingly; set on /admin, off for new devices).
 """
 
 import asyncio
@@ -76,8 +77,8 @@ async def remove_item(collection: str, item_id: str) -> dict:
     return {"ok": True, "item": await asyncio.to_thread(_store().remove_item, collection, item_id)}
 
 
-async def apply_lines(lines: str) -> dict:
-    res = await asyncio.to_thread(_store().apply_text, lines, True)
+async def apply_lines(lines: str, allow_commands: bool = False) -> dict:
+    res = await asyncio.to_thread(_store().apply_text, lines, allow_commands)
     return {"ok": bool(res) and all(r["op"] != "error" for r in res),
             "results": res, **({} if res else {"error": "no PM lines found"})}
 
