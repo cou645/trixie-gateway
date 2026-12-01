@@ -705,7 +705,7 @@ class TrixieGateway:
             "sda2":           str(self.sda2),
             "data_uuid":      DATA_UUID,
             "journal_events": self.journal.count(),
-            "gateway_version": "0.3.1",
+            "gateway_version": "0.3.2",
             "platform":        "debian-trixie",
             "display":         "x11",
             "init":            "systemd",
