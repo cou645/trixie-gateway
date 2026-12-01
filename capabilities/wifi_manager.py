@@ -16,7 +16,6 @@ ever publishes a local port).
 import asyncio
 import json
 import os
-import pwd
 import re
 import shutil
 
@@ -49,7 +48,9 @@ async def _ctl(*args: str, timeout: int = 90) -> tuple[int, dict]:
         return 501, {"ok": False, "error": "Wi-Fi Manager isn't installed on this PC "
                      "(or its module isn't loaded)."}
     env = dict(os.environ)
-    env.setdefault("HOME", pwd.getpwuid(os.getuid()).pw_dir)      # its saved AirBlit settings
+    if "HOME" not in env:                       # its saved AirBlit settings
+        import pwd                              # Unix only: a top-level import broke
+        env["HOME"] = pwd.getpwuid(os.getuid()).pw_dir   # the Windows build (v0.3.2)
     try:
         proc = await asyncio.create_subprocess_exec(
             cmd, "ctl", *args, env=env,
